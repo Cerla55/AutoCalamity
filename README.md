@@ -66,4 +66,7 @@ Players have five health points and can only take five damage before dying. Afte
 Enemies and Hazards
 Throughout each level, players will encounter enemies and environmental hazards such as spikes.
 
+AutoCalamity EXE: https://drive.google.com/file/d/1UCi-RPfCRec1MFjltq493P-FqU1UPgYO/view?usp=drive_link
+README in Docs Format: https://docs.google.com/document/d/16Q5AvluQxlV7xUk_UXEC88TTfTjYmWsgtI83-jfiuh4/edit?tab=t.0
+
 
