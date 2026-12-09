@@ -1,0 +1,483 @@
+using System;
+using UnityEngine;
+using Leap;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+public class LeapInput : MonoBehaviour
+{
+    [Header("Animator Hooks")]
+    public GenericAnimatorStateSetter script;
+    [Tooltip("Not used by this script. Kept so existing Inspector references are not lost.")]
+    public GenericAnimatorStateSetter script2;
+    [Tooltip("Not used by this script. Kept so existing Inspector references are not lost.")]
+    public GenericAnimatorStateSetter script3;
+    [Tooltip("Off: isJump follows hand-up and isSlide follows hand-down.\n" +
+             "On: swapped (isSlide follows hand-up, isJump follows hand-down), like the original script.")]
+    public bool swapAnimatorJumpSlide = false;
+
+    public enum PreferredHand { Any, Left, Right }
+    public enum AttackType { None, Attack1, Attack2, Attack3 }
+
+    [Header("Tracking")]
+    public LeapProvider provider;
+    public PreferredHand preferredHand = PreferredHand.Any;
+    [Range(0f, 1f), Tooltip("Frames with tracking confidence below this are ignored.")]
+    public float minConfidence = 0.35f;
+    [Tooltip("Seconds of lost tracking to ride out before input is cleared.")]
+    public float lostGraceTime = 0.15f;
+    [Tooltip("If tracking is lost longer than this, the neutral point is re-captured on return.")]
+    public float recalibrateAfterLost = 1.0f;
+
+    [Header("Calibration")]
+    [Tooltip("The hand must stay this still (m/s) to capture the neutral point.")]
+    public float calibrationMaxSpeed = 0.08f;
+    [Tooltip("Seconds the hand must stay still before the neutral point is captured.")]
+    public float calibrationSettleTime = 0.4f;
+
+    [Header("Horizontal (meters)")]
+    public float horizontalDeadzone = 0.05f;
+    public float horizontalRange = 0.15f;
+    [Tooltip("1 = linear. Higher values give finer control near center.")]
+    public float horizontalCurve = 1.5f;
+
+    [Header("Vertical (meters)")]
+    public float jumpHeight = 0.08f;
+    public float slideHeight = 0.08f;
+    [Tooltip("How far back toward neutral the hand must come to release jump/slide.")]
+    public float verticalHysteresis = 0.02f;
+    [Tooltip("Seconds the hand must stay past the threshold before jump/slide registers.")]
+    public float verticalHoldTime = 0.05f;
+    [Range(0f, 1f), Tooltip("Jump/slide cannot START while grab strength is above this (hand closing).")]
+    public float suppressVerticalAboveGrab = 0.7f;
+
+    [Header("Smoothing")]
+    [Tooltip("Higher = snappier, lower = smoother. 0 disables smoothing.")]
+    public float smoothing = 18f;
+
+    [Header("Attack (Fist)")]
+    [Range(0f, 1f)] public float fistThreshold = 0.88f;
+    [Range(0f, 1f)] public float fistReleaseThreshold = 0.6f;
+    [Tooltip("Seconds the grab must stay above the threshold before it counts as a fist.")]
+    public float fistHoldTime = 0.08f;
+    [Tooltip("Fist starts are ignored while the palm moves faster than this (m/s).")]
+    public float maxPalmSpeedForFist = 0.8f;
+    public float attackCooldown = 0.4f;
+    public GameObject attack1;
+    public GameObject attack2;
+    public GameObject attack3;
+    public AttackType selectedAttack = AttackType.Attack1;
+
+    [Header("Debug")]
+    public bool showDebug = false;
+
+    public float Horizontal { get; private set; }
+    public bool Jump { get; private set; }
+    public bool Slide { get; private set; }
+    public bool HandPresent { get; private set; }
+    public bool Fist { get; private set; }
+    public bool Calibrated { get { return calibrated; } }
+    public float FistProgress { get; private set; }
+
+    public bool JumpPressed { get; private set; }
+    public bool SlidePressed { get; private set; }
+    public bool AttackPressed { get; private set; }
+    public AttackType CurrentAttack { get; private set; }
+
+    public event Action<AttackType, GameObject> OnAttack;
+
+    private Vector3 neutral;
+    private Vector3 smoothedPalm;
+    private Vector3 prevPalm;
+    private bool hasPrevPalm;
+    private float palmSpeed;
+    private bool calibrated;
+    private float calibrationTimer;
+
+    private float lostTimer;
+    private float nextAttackTime;
+    private float nextProviderSearch;
+
+    private float jumpTimer;
+    private float slideTimer;
+    private float fistTimer;
+
+    private bool handLocked;
+    private bool lockedIsLeft;
+
+    private float dbgOffsetX, dbgOffsetY, dbgGrab, dbgConfidence;
+
+    private void Update()
+    {
+        JumpPressed = false;
+        SlidePressed = false;
+        AttackPressed = false;
+
+        float dt = Time.deltaTime;
+
+        if (!EnsureProvider())
+        {
+            ClearInput();
+            return;
+        }
+
+        Hand hand = GetHand(provider.CurrentFrame);
+
+        if (hand == null)
+        {
+            HandleLostTracking(dt);
+            return;
+        }
+
+        lostTimer = 0f;
+        HandPresent = true;
+
+        Vector3 palm = hand.PalmPosition;
+        UpdatePalmSpeed(palm, dt);
+
+        dbgConfidence = hand.Confidence;
+        dbgGrab = hand.GrabStrength;
+
+        if (RecalibratePressed())
+        {
+            CaptureNeutral(palm);
+        }
+        else if (!calibrated)
+        {
+            smoothedPalm = palm;
+
+            if (palmSpeed < calibrationMaxSpeed)
+                calibrationTimer += dt;
+            else
+                calibrationTimer = 0f;
+
+            if (calibrationTimer >= calibrationSettleTime)
+            {
+                CaptureNeutral(palm);
+            }
+            else
+            {
+                ResetOutputs();
+                PushAnimatorFlags();
+                return;
+            }
+        }
+
+        if (smoothing > 0f)
+        {
+            float t = 1f - Mathf.Exp(-smoothing * dt);
+            smoothedPalm = Vector3.Lerp(smoothedPalm, palm, t);
+        }
+        else
+        {
+            smoothedPalm = palm;
+        }
+
+        Vector3 offset = smoothedPalm - neutral;
+        dbgOffsetX = offset.x;
+        dbgOffsetY = offset.y;
+
+        float grab = hand.GrabStrength;
+
+        Horizontal = ComputeHorizontal(offset.x);
+        UpdateVertical(offset.y, grab, dt);
+        UpdateAttack(grab, dt);
+
+        PushAnimatorFlags();
+    }
+
+    private bool EnsureProvider()
+    {
+        if (provider != null)
+            return true;
+
+        if (Time.unscaledTime < nextProviderSearch)
+            return false;
+
+        nextProviderSearch = Time.unscaledTime + 1f;
+        provider = FindFirstObjectByType<LeapProvider>();
+        return provider != null;
+    }
+
+    private Hand GetHand(Frame frame)
+    {
+        if (frame == null || frame.Hands == null || frame.Hands.Count == 0)
+            return null;
+
+        if (preferredHand != PreferredHand.Any)
+        {
+            bool wantLeft = preferredHand == PreferredHand.Left;
+            foreach (Hand h in frame.Hands)
+            {
+                if (h.IsLeft == wantLeft && h.Confidence >= minConfidence)
+                    return h;
+            }
+            return null;
+        }
+
+        if (handLocked)
+        {
+            foreach (Hand h in frame.Hands)
+            {
+                if (h.IsLeft == lockedIsLeft && h.Confidence >= minConfidence)
+                    return h;
+            }
+            return null;
+        }
+
+        foreach (Hand h in frame.Hands)
+        {
+            if (h.Confidence >= minConfidence)
+            {
+                handLocked = true;
+                lockedIsLeft = h.IsLeft;
+                return h;
+            }
+        }
+
+        return null;
+    }
+
+    private void HandleLostTracking(float dt)
+    {
+        lostTimer += dt;
+
+        if (lostTimer > lostGraceTime)
+            ClearInput();
+
+        if (lostTimer > recalibrateAfterLost)
+        {
+            calibrated = false;
+            calibrationTimer = 0f;
+        }
+    }
+
+    private void UpdatePalmSpeed(Vector3 palm, float dt)
+    {
+        if (hasPrevPalm && dt > 0.0001f)
+        {
+            float instant = (palm - prevPalm).magnitude / dt;
+            float t = 1f - Mathf.Exp(-20f * dt);
+            palmSpeed = Mathf.Lerp(palmSpeed, instant, t);
+        }
+        else
+        {
+            palmSpeed = 0f;
+        }
+
+        prevPalm = palm;
+        hasPrevPalm = true;
+    }
+
+    private void CaptureNeutral(Vector3 palm)
+    {
+        neutral = palm;
+        smoothedPalm = palm;
+        calibrated = true;
+        calibrationTimer = 0f;
+
+        jumpTimer = 0f;
+        slideTimer = 0f;
+        fistTimer = 0f;
+    }
+
+    private float ComputeHorizontal(float x)
+    {
+        float abs = Mathf.Abs(x);
+        if (abs <= horizontalDeadzone)
+            return 0f;
+
+        float span = Mathf.Max(horizontalRange - horizontalDeadzone, 0.0001f);
+        float normalized = Mathf.Clamp01((abs - horizontalDeadzone) / span);
+        float curved = Mathf.Pow(normalized, horizontalCurve);
+
+        return Mathf.Sign(x) * curved;
+    }
+
+    private void UpdateVertical(float y, float grab, float dt)
+    {
+        bool suppressStart = grab > suppressVerticalAboveGrab;
+
+        bool jumpNow = Jump;
+        bool slideNow = Slide;
+
+        if (Jump)
+        {
+            if (y <= jumpHeight - verticalHysteresis)
+                jumpNow = false;
+            jumpTimer = 0f;
+        }
+        else if (!suppressStart && y > jumpHeight)
+        {
+            jumpTimer += dt;
+            if (jumpTimer >= verticalHoldTime)
+                jumpNow = true;
+        }
+        else
+        {
+            jumpTimer = 0f;
+        }
+
+        if (Slide)
+        {
+            if (y >= -(slideHeight - verticalHysteresis))
+                slideNow = false;
+            slideTimer = 0f;
+        }
+        else if (!suppressStart && y < -slideHeight)
+        {
+            slideTimer += dt;
+            if (slideTimer >= verticalHoldTime)
+                slideNow = true;
+        }
+        else
+        {
+            slideTimer = 0f;
+        }
+
+        JumpPressed = jumpNow && !Jump;
+        SlidePressed = slideNow && !Slide;
+
+        Jump = jumpNow;
+        Slide = slideNow;
+    }
+
+    private void UpdateAttack(float grab, float dt)
+    {
+        FistProgress = Mathf.Clamp01(Mathf.InverseLerp(fistReleaseThreshold, fistThreshold, grab));
+
+        bool started = false;
+
+        if (Fist)
+        {
+            if (grab < fistReleaseThreshold)
+            {
+                Fist = false;
+                fistTimer = 0f;
+            }
+        }
+        else
+        {
+            bool steady = palmSpeed <= maxPalmSpeedForFist;
+
+            if (grab > fistThreshold && steady)
+            {
+                fistTimer += dt;
+                if (fistTimer >= fistHoldTime)
+                {
+                    Fist = true;
+                    started = true;
+                }
+            }
+            else
+            {
+                fistTimer = 0f;
+            }
+        }
+
+        if (!started || Time.time < nextAttackTime)
+            return;
+
+        nextAttackTime = Time.time + attackCooldown;
+        AttackPressed = true;
+
+        CurrentAttack = selectedAttack;
+        OnAttack?.Invoke(CurrentAttack, GetAttack(CurrentAttack));
+    }
+
+    public GameObject GetAttack(AttackType type)
+    {
+        switch (type)
+        {
+            case AttackType.Attack1: return attack1;
+            case AttackType.Attack2: return attack2;
+            case AttackType.Attack3: return attack3;
+            default: return null;
+        }
+    }
+
+    public void SetAttack(AttackType type)
+    {
+        selectedAttack = type;
+    }
+
+    public void Recalibrate()
+    {
+        calibrated = false;
+        calibrationTimer = 0f;
+    }
+
+    private bool RecalibratePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.R);
+#endif
+    }
+
+    private void PushAnimatorFlags()
+    {
+        if (script == null)
+            return;
+
+        if (swapAnimatorJumpSlide)
+        {
+            script.isSlide = Jump;
+            script.isJump = Slide;
+        }
+        else
+        {
+            script.isJump = Jump;
+            script.isSlide = Slide;
+        }
+
+        script.isAbility = Fist;
+    }
+
+    private void ResetOutputs()
+    {
+        Horizontal = 0f;
+        Jump = false;
+        Slide = false;
+        Fist = false;
+        FistProgress = 0f;
+
+        jumpTimer = 0f;
+        slideTimer = 0f;
+        fistTimer = 0f;
+    }
+
+    private void ClearInput()
+    {
+        HandPresent = false;
+        ResetOutputs();
+
+        hasPrevPalm = false;
+        palmSpeed = 0f;
+        handLocked = false;
+
+        PushAnimatorFlags();
+    }
+
+    private void OnGUI()
+    {
+        if (!showDebug)
+            return;
+
+        GUILayout.BeginArea(new Rect(10, 10, 320, 260), GUI.skin.box);
+        GUILayout.Label("LeapInput debug");
+        GUILayout.Label("Hand present: " + HandPresent + "   Calibrated: " + calibrated);
+        GUILayout.Label("Confidence: " + dbgConfidence.ToString("F2") + "  (min " + minConfidence.ToString("F2") + ")");
+        GUILayout.Label("Offset X: " + dbgOffsetX.ToString("F3") + " m   Horizontal: " + Horizontal.ToString("F2"));
+        GUILayout.Label("Offset Y: " + dbgOffsetY.ToString("F3") + " m  (jump > " + jumpHeight.ToString("F2") +
+                        ", slide < -" + slideHeight.ToString("F2") + ")");
+        GUILayout.Label("Jump: " + Jump + "   Slide: " + Slide);
+        GUILayout.Label("Grab: " + dbgGrab.ToString("F2") + "  (fist > " + fistThreshold.ToString("F2") +
+                        ", release < " + fistReleaseThreshold.ToString("F2") + ")");
+        GUILayout.Label("Fist: " + Fist + "   Progress: " + FistProgress.ToString("F2"));
+        GUILayout.Label("Palm speed: " + palmSpeed.ToString("F2") + " m/s  (fist max " + maxPalmSpeedForFist.ToString("F2") + ")");
+        GUILayout.EndArea();
+    }
+}
