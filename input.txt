@@ -1,0 +1,678 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using Leap;
+
+public class LeapInput : MonoBehaviour
+{
+    [Header("Animator Hooks")]
+    public GenericAnimatorStateSetter script;
+    [Tooltip("Not used by this script. Kept so existing Inspector references are not lost.")]
+    public GenericAnimatorStateSetter script2;
+    [Tooltip("Not used by this script. Kept so existing Inspector references are not lost.")]
+    public GenericAnimatorStateSetter script3;
+    [Tooltip("Off: isJump follows jump and isSlide follows slide.\nOn: swapped.")]
+    public bool swapAnimatorJumpSlide = false;
+
+    public enum PreferredHand { Any, Left, Right }
+    public enum AttackType { None, Attack1, Attack2, Attack3 }
+    public enum Gesture { None, SwipeLeft, SwipeRight, Up }
+
+    [Header("Tracking")]
+    public LeapProvider provider;
+    public PreferredHand preferredHand = PreferredHand.Any;
+    [Range(0f, 1f)] public float minConfidence = 0f;
+    public float lostGraceTime = 0.15f;
+
+    [Header("Units")]
+    public bool autoDetectUnits = true;
+    public float unitScale = 1f;
+
+    [Header("Velocity")]
+    [Tooltip("Seconds of palm history used to measure speed. Higher = steadier, lower = more responsive.")]
+    public float velocityWindow = 0.1f;
+
+    [Header("Gesture Detection")]
+    [Tooltip("Palm speed (m/s) that starts a possible gesture.")]
+    public float startSpeed = 0.4f;
+    [Tooltip("If palm speed falls below this (m/s) before the gesture completes, it is cancelled. Also the speed needed to rest between gestures.")]
+    public float endSpeed = 0.2f;
+    [Tooltip("Gesture is cancelled if it takes longer than this.")]
+    public float maxGestureTime = 0.7f;
+    [Tooltip("Jump only: how much more the hand must travel up than sideways or in depth.")]
+    public float axisDominance = 1.6f;
+    [Tooltip("Swipe: how much more the hand must travel sideways than up/down. Lower = more forgiving.")]
+    public float looseDominance = 1.15f;
+    [Tooltip("Swipe ignores forward/back (depth) movement, since arm arcs add a lot of it.")]
+    public bool ignoreDepthForSwipe = true;
+    [Tooltip("Minimum time between any two gestures.")]
+    public float gestureCooldown = 0.25f;
+    [Tooltip("A gesture in the opposite direction within this time is treated as the hand returning and ignored.")]
+    public float returnLockTime = 0.35f;
+    [Range(0f, 1f), Tooltip("Gestures cannot start while grab strength is above this.")]
+    public float maxGrabForGesture = 0.6f;
+
+    [Header("Swipe Left / Right")]
+    public float swipeDistance = 0.06f;
+    public float horizontalHoldTime = 0.2f;
+
+    [Header("Jump (hand up)")]
+    public float jumpDistance = 0.1f;
+    public float jumpHoldTime = 0.35f;
+
+    [Header("Slide (pinch: thumb touching a finger)")]
+    [Range(0f, 1f), Tooltip("Pinch strength needed to start slide. Lower = easier to trigger.")]
+    public float pinchStartThreshold = 0.8f;
+    [Range(0f, 1f), Tooltip("Slide ends when pinch strength falls below this. Keep it lower than the start value.")]
+    public float pinchReleaseThreshold = 0.5f;
+    [Range(0f, 1f), Tooltip("A closed fist also reads as a pinch, so slide cannot start while grab strength is above this.")]
+    public float pinchMaxGrab = 0.75f;
+    [Tooltip("The pinch must be held this long (seconds) before slide starts.")]
+    public float slideEnterTime = 0.05f;
+    [Tooltip("The pinch must be lost this long (seconds) before slide ends.")]
+    public float slideExitTime = 0.1f;
+    [Tooltip("Slide cannot start while the palm moves faster than this (m/s).")]
+    public float slideMaxSpeed = 1.5f;
+
+    [Header("Attack (Fist)")]
+    [Range(0f, 1f)] public float fistThreshold = 0.88f;
+    [Range(0f, 1f)] public float fistReleaseThreshold = 0.6f;
+    public float fistHoldTime = 0.08f;
+    public float maxPalmSpeedForFist = 0.8f;
+    public float attackCooldown = 0.4f;
+    public GameObject attack1;
+    public GameObject attack2;
+    public GameObject attack3;
+    public AttackType selectedAttack = AttackType.Attack1;
+
+    [Header("Debug")]
+    public bool showDebug = false;
+
+    public float Horizontal { get; private set; }
+    public bool Jump { get; private set; }
+    public bool Slide { get; private set; }
+    public bool HandPresent { get; private set; }
+    public bool Fist { get; private set; }
+    public bool Calibrated { get { return HandPresent; } }
+    public float FistProgress { get; private set; }
+
+    public bool JumpPressed { get; private set; }
+    public bool SlidePressed { get; private set; }
+    public bool SwipeLeftPressed { get; private set; }
+    public bool SwipeRightPressed { get; private set; }
+    public bool AttackPressed { get; private set; }
+    public AttackType CurrentAttack { get; private set; }
+    public Gesture LastGesture { get; private set; }
+
+    public event Action<AttackType, GameObject> OnAttack;
+    public event Action<Gesture> OnGesture;
+
+    private struct Sample
+    {
+        public float t;
+        public Vector3 p;
+    }
+
+    private readonly List<Sample> history = new List<Sample>(64);
+    private Vector3 velocity;
+    private float speed;
+
+    private bool strokeActive;
+    private bool needRest = true;
+    private Vector3 strokeStart;
+    private float strokeStartTime;
+    private float cooldownEnd;
+    private float lastGestureTime = -10f;
+
+    private float jumpUntil;
+    private float horizontalUntil;
+    private float horizontalDir;
+
+    private bool slidePose;
+    private float slideEnterTimer;
+    private float slideExitTimer;
+
+    private float lostTimer;
+    private float nextAttackTime;
+    private float nextProviderSearch;
+    private float fistTimer;
+
+    private bool handLocked;
+    private bool lockedIsLeft;
+
+    private bool unitsResolved;
+    private float activeScale = 1f;
+
+    private LeapProvider subscribedProvider;
+    private Frame cachedFrame;
+
+    private float dbgGrab, dbgConfidence, dbgPinch;
+    private int dbgHandCount;
+    private bool warnedNoAnimator;
+
+    private void Awake()
+    {
+        if (script == null)
+            script = GetComponent<GenericAnimatorStateSetter>();
+    }
+
+    private void OnEnable()
+    {
+        Subscribe();
+    }
+
+    private void OnDisable()
+    {
+        Unsubscribe();
+    }
+
+    private void Subscribe()
+    {
+        if (provider == null || subscribedProvider == provider)
+            return;
+
+        Unsubscribe();
+        provider.OnUpdateFrame += OnProviderFrame;
+        subscribedProvider = provider;
+    }
+
+    private void Unsubscribe()
+    {
+        if (subscribedProvider != null)
+            subscribedProvider.OnUpdateFrame -= OnProviderFrame;
+
+        subscribedProvider = null;
+    }
+
+    private void OnProviderFrame(Frame frame)
+    {
+        cachedFrame = frame;
+    }
+
+    private void Update()
+    {
+        JumpPressed = false;
+        SlidePressed = false;
+        SwipeLeftPressed = false;
+        SwipeRightPressed = false;
+        AttackPressed = false;
+
+        float dt = Time.deltaTime;
+        float now = Time.unscaledTime;
+
+        if (!EnsureProvider())
+        {
+            ClearInput();
+            return;
+        }
+
+        Subscribe();
+
+        Hand hand = GetHand(GetFrame());
+
+        if (hand == null)
+        {
+            HandleLostTracking(dt);
+            return;
+        }
+
+        lostTimer = 0f;
+        HandPresent = true;
+
+        Vector3 rawPalm = hand.PalmPosition;
+        ResolveUnits(rawPalm);
+        Vector3 palm = rawPalm * activeScale;
+
+        UpdateVelocity(palm, now);
+
+        float grab = hand.GrabStrength;
+        dbgConfidence = hand.Confidence;
+        dbgGrab = grab;
+
+        UpdateSlidePose(hand, grab, dt);
+        UpdateGestures(palm, grab, now);
+        UpdateAttack(grab, dt);
+        ApplyHeldOutputs(now);
+
+        PushAnimatorFlags();
+    }
+
+    private bool EnsureProvider()
+    {
+        if (provider != null)
+            return true;
+
+        if (Time.unscaledTime < nextProviderSearch)
+            return false;
+
+        nextProviderSearch = Time.unscaledTime + 1f;
+        provider = FindFirstObjectByType<LeapProvider>();
+        return provider != null;
+    }
+
+    private Frame GetFrame()
+    {
+        Frame frame = provider.CurrentFrame;
+
+        if (frame != null && frame.Hands != null && frame.Hands.Count > 0)
+            return frame;
+
+        if (cachedFrame != null && cachedFrame.Hands != null && cachedFrame.Hands.Count > 0)
+            return cachedFrame;
+
+        return frame;
+    }
+
+    private void ResolveUnits(Vector3 rawPalm)
+    {
+        if (unitsResolved)
+            return;
+
+        if (autoDetectUnits)
+            activeScale = rawPalm.magnitude > 10f ? 0.001f : 1f;
+        else
+            activeScale = unitScale;
+
+        unitsResolved = true;
+    }
+
+    private Hand GetHand(Frame frame)
+    {
+        dbgHandCount = 0;
+
+        if (frame == null || frame.Hands == null || frame.Hands.Count == 0)
+            return null;
+
+        dbgHandCount = frame.Hands.Count;
+
+        if (preferredHand != PreferredHand.Any)
+        {
+            bool wantLeft = preferredHand == PreferredHand.Left;
+            foreach (Hand h in frame.Hands)
+            {
+                if (h.IsLeft == wantLeft && h.Confidence >= minConfidence)
+                    return h;
+            }
+            return null;
+        }
+
+        if (handLocked)
+        {
+            foreach (Hand h in frame.Hands)
+            {
+                if (h.IsLeft == lockedIsLeft && h.Confidence >= minConfidence)
+                    return h;
+            }
+
+            if (lostTimer > lostGraceTime)
+                handLocked = false;
+
+            return null;
+        }
+
+        foreach (Hand h in frame.Hands)
+        {
+            if (h.Confidence >= minConfidence)
+            {
+                handLocked = true;
+                lockedIsLeft = h.IsLeft;
+                return h;
+            }
+        }
+
+        return null;
+    }
+
+    private void HandleLostTracking(float dt)
+    {
+        lostTimer += dt;
+
+        if (lostTimer > lostGraceTime)
+            ClearInput();
+    }
+
+    private void UpdateVelocity(Vector3 palm, float now)
+    {
+        Sample s;
+        s.t = now;
+        s.p = palm;
+        history.Add(s);
+
+        while (history.Count > 2 && now - history[0].t > velocityWindow)
+            history.RemoveAt(0);
+
+        if (history.Count < 2)
+        {
+            velocity = Vector3.zero;
+            speed = 0f;
+            return;
+        }
+
+        Sample first = history[0];
+        Sample last = history[history.Count - 1];
+        float span = last.t - first.t;
+
+        if (span < 0.02f)
+        {
+            velocity = Vector3.zero;
+            speed = 0f;
+            return;
+        }
+
+        velocity = (last.p - first.p) / span;
+        speed = velocity.magnitude;
+    }
+
+    private void UpdateSlidePose(Hand hand, float grab, float dt)
+    {
+        float pinch = hand.PinchStrength;
+        dbgPinch = pinch;
+
+        if (slidePose)
+        {
+            bool holdOk = pinch >= pinchReleaseThreshold && grab <= pinchMaxGrab + 0.15f;
+
+            if (holdOk)
+            {
+                slideExitTimer = 0f;
+            }
+            else
+            {
+                slideExitTimer += dt;
+                if (slideExitTimer >= slideExitTime)
+                {
+                    slidePose = false;
+                    slideExitTimer = 0f;
+                    needRest = true;
+                }
+            }
+
+            return;
+        }
+
+        bool enterOk = pinch >= pinchStartThreshold
+                       && grab <= pinchMaxGrab
+                       && speed <= slideMaxSpeed
+                       && !Fist;
+
+        if (!enterOk)
+        {
+            slideEnterTimer = 0f;
+            return;
+        }
+
+        slideEnterTimer += dt;
+
+        if (slideEnterTimer >= slideEnterTime)
+        {
+            slidePose = true;
+            slideEnterTimer = 0f;
+            slideExitTimer = 0f;
+            SlidePressed = true;
+            strokeActive = false;
+            needRest = true;
+            jumpUntil = 0f;
+            horizontalUntil = 0f;
+        }
+    }
+
+    private void UpdateGestures(Vector3 palm, float grab, float now)
+    {
+        if (slidePose)
+        {
+            strokeActive = false;
+            return;
+        }
+
+        bool handOpen = grab <= maxGrabForGesture && !Fist;
+
+        if (!handOpen)
+        {
+            strokeActive = false;
+            needRest = true;
+            return;
+        }
+
+        if (needRest)
+        {
+            if (speed < endSpeed)
+                needRest = false;
+            return;
+        }
+
+        if (now < cooldownEnd)
+            return;
+
+        if (!strokeActive)
+        {
+            if (speed > startSpeed && history.Count > 0)
+            {
+                strokeActive = true;
+                strokeStart = history[0].p;
+                strokeStartTime = history[0].t;
+            }
+            return;
+        }
+
+        if (speed < endSpeed || now - strokeStartTime > maxGestureTime)
+        {
+            strokeActive = false;
+            return;
+        }
+
+        Vector3 d = palm - strokeStart;
+        float ax = Mathf.Abs(d.x);
+        float ay = Mathf.Abs(d.y);
+        float az = Mathf.Abs(d.z);
+        float azLoose = ignoreDepthForSwipe ? 0f : az;
+
+        Gesture g = Gesture.None;
+
+        if (ax >= swipeDistance && ax > ay * looseDominance && ax > azLoose * looseDominance)
+            g = d.x > 0f ? Gesture.SwipeRight : Gesture.SwipeLeft;
+        else if (d.y > 0f && ay >= jumpDistance && ay > ax * axisDominance && ay > az * axisDominance)
+            g = Gesture.Up;
+
+        if (g == Gesture.None)
+            return;
+
+        strokeActive = false;
+        needRest = true;
+
+        if (IsReturnMotion(g, now))
+            return;
+
+        FireGesture(g, now);
+    }
+
+    private bool IsReturnMotion(Gesture g, float now)
+    {
+        if (now - lastGestureTime > returnLockTime)
+            return false;
+
+        if (g == Gesture.SwipeLeft && LastGesture == Gesture.SwipeRight) return true;
+        if (g == Gesture.SwipeRight && LastGesture == Gesture.SwipeLeft) return true;
+
+        return false;
+    }
+
+    private void FireGesture(Gesture g, float now)
+    {
+        LastGesture = g;
+        lastGestureTime = now;
+        cooldownEnd = now + gestureCooldown;
+
+        switch (g)
+        {
+            case Gesture.SwipeLeft:
+                SwipeLeftPressed = true;
+                horizontalDir = -1f;
+                horizontalUntil = now + horizontalHoldTime;
+                break;
+            case Gesture.SwipeRight:
+                SwipeRightPressed = true;
+                horizontalDir = 1f;
+                horizontalUntil = now + horizontalHoldTime;
+                break;
+            case Gesture.Up:
+                JumpPressed = true;
+                jumpUntil = now + jumpHoldTime;
+                break;
+        }
+
+        if (OnGesture != null)
+            OnGesture(g);
+    }
+
+    private void ApplyHeldOutputs(float now)
+    {
+        Horizontal = now < horizontalUntil ? horizontalDir : 0f;
+        Jump = now < jumpUntil;
+        Slide = slidePose;
+    }
+
+    private void UpdateAttack(float grab, float dt)
+    {
+        FistProgress = Mathf.Clamp01(Mathf.InverseLerp(fistReleaseThreshold, fistThreshold, grab));
+
+        bool started = false;
+
+        if (Fist)
+        {
+            if (grab < fistReleaseThreshold)
+            {
+                Fist = false;
+                fistTimer = 0f;
+                needRest = true;
+            }
+        }
+        else
+        {
+            bool steady = speed <= maxPalmSpeedForFist;
+
+            if (grab > fistThreshold && steady)
+            {
+                fistTimer += dt;
+                if (fistTimer >= fistHoldTime)
+                {
+                    Fist = true;
+                    started = true;
+                    strokeActive = false;
+                    needRest = true;
+                }
+            }
+            else
+            {
+                fistTimer = 0f;
+            }
+        }
+
+        if (!started || Time.time < nextAttackTime)
+            return;
+
+        nextAttackTime = Time.time + attackCooldown;
+        AttackPressed = true;
+
+        CurrentAttack = selectedAttack;
+        if (OnAttack != null)
+            OnAttack(CurrentAttack, GetAttack(CurrentAttack));
+    }
+
+    public GameObject GetAttack(AttackType type)
+    {
+        switch (type)
+        {
+            case AttackType.Attack1: return attack1;
+            case AttackType.Attack2: return attack2;
+            case AttackType.Attack3: return attack3;
+            default: return null;
+        }
+    }
+
+    public void SetAttack(AttackType type)
+    {
+        selectedAttack = type;
+    }
+
+    public void Recalibrate()
+    {
+        history.Clear();
+        strokeActive = false;
+        needRest = true;
+    }
+
+    private void PushAnimatorFlags()
+    {
+        if (script == null)
+        {
+            if (!warnedNoAnimator)
+            {
+                warnedNoAnimator = true;
+                Debug.LogWarning("LeapInput: no GenericAnimatorStateSetter assigned, animator flags will not be set.", this);
+            }
+            return;
+        }
+
+        if (swapAnimatorJumpSlide)
+        {
+            script.isSlide = Jump;
+            script.isJump = Slide;
+        }
+        else
+        {
+            script.isJump = Jump;
+            script.isSlide = Slide;
+        }
+
+        script.isAbility = Fist;
+    }
+
+    private void ClearInput()
+    {
+        HandPresent = false;
+
+        Horizontal = 0f;
+        Jump = false;
+        Slide = false;
+        Fist = false;
+        FistProgress = 0f;
+
+        jumpUntil = 0f;
+        horizontalUntil = 0f;
+        slidePose = false;
+        slideEnterTimer = 0f;
+        slideExitTimer = 0f;
+        fistTimer = 0f;
+
+        history.Clear();
+        velocity = Vector3.zero;
+        speed = 0f;
+        strokeActive = false;
+        needRest = true;
+        handLocked = false;
+
+        PushAnimatorFlags();
+    }
+
+    private void OnGUI()
+    {
+        if (!showDebug)
+            return;
+
+        GUILayout.BeginArea(new Rect(10, 10, 380, 300), GUI.skin.box);
+        GUILayout.Label("LeapInput debug");
+        GUILayout.Label("Provider: " + (provider != null ? provider.name : "none") + "   Hands in frame: " + dbgHandCount);
+        GUILayout.Label("Hand present: " + HandPresent + "   Unit scale: " + activeScale.ToString("F3"));
+        GUILayout.Label("Confidence: " + dbgConfidence.ToString("F2"));
+        GUILayout.Label("Velocity: " + velocity.x.ToString("F2") + ", " + velocity.y.ToString("F2") + ", " + velocity.z.ToString("F2") +
+                        "   Speed: " + speed.ToString("F2") + " m/s");
+        GUILayout.Label("Stroke active: " + strokeActive + "   Needs rest: " + needRest);
+        GUILayout.Label("Last gesture: " + LastGesture);
+        GUILayout.Label("Horizontal: " + Horizontal.ToString("F1") + "   Jump: " + Jump + "   Slide: " + Slide);
+        GUILayout.Label("Pinch: " + dbgPinch.ToString("F2") + "  (start > " + pinchStartThreshold.ToString("F2") +
+                        ", release < " + pinchReleaseThreshold.ToString("F2") + ")");
+        GUILayout.Label("Grab: " + dbgGrab.ToString("F2") + "  (pinch needs < " + pinchMaxGrab.ToString("F2") + ", fist > " + fistThreshold.ToString("F2") + ")");
+        GUILayout.Label("Fist: " + Fist + "   Progress: " + FistProgress.ToString("F2"));
+        GUILayout.EndArea();
+    }
+}
