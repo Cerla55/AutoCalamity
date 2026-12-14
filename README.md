@@ -1,9 +1,13 @@
 ﻿# Team-2-Interactive-Programming-AutoCalamity
 AutoCalamity (Final Build)
+
 Overview
+
 AutoCalamity is a 2D autorunner that uses the Leap Motion Controller as its primary input method. Players can choose between three heroes: Knight, Pacifist, and Sorcerer.
 Each hero has their own unique abilities that players can use to fight off enemies as they navigate through each level.
+
 Installation Instructions
+
 Extract ZIP File
 Connect Leap Motion Controller to your computer
 Make Sure Ultraleap software is installed and running
