@@ -26,16 +26,24 @@ Abilities vary depending on the selected hero:
 
 
 Knight - Swing a sword to attack enemies (Medium Mode)
+
 Pacifist - Parry incoming attacks to defend yourself (Hard Mode)
+
 Sorcerer - Shoot purple flames at enemies (Easy Mode)
 
 
 All hero abilities are performed by making a fist gesture with Leap Motion Controller.
+
 The player automatically runs forward throughout each level. Movement is controlled using the following hand gestures:
+
 Swipe Left - Move left
+
 Swipe Right - Move right
+
 Swipe Up - Jump
+
 Pinch (no ring or pinky finger) - Slide
+
 
 
 Main Menu
@@ -52,35 +60,53 @@ Fist - Select hero
 
 
 Changes and Fixes
+
 The Pacifist Block work on everyone else's end, we had no issues
+
 Swipe down was changed to a fist (we were planned on changing the gesture to a fist after having issues playing with it during the alpha)
+
 Sensitivity on Controls have been changed (No more false positives)
+
 Damage Indicator fixed (Enemies and Spikes deal 1 damage, void instant kills)
+
 Gameplay Features
+
 Main Menu
+
 The main menu allows players to navigate the game's options and begin playing.
 
 
 
+
 Character Selection
+
 Players can choose between three heroes: Knight, Pacifist, and Sorcerer.
 
 
+
 Player Movement
+
 The player automatically runs forward throughout each level. Players can move right, jump, and slide to avoid enemies and obstacles using the Leap Motion Controller.
+
  
 
 
 Health and Damage
+
 Players have five health points and can only take five damage before dying. After taking the first hit the player is briefly invulnerable to attacks. A hurt screen vignette will also appear to indicate the player is injured.
 
 
+
 Enemies and Hazards
+
 Throughout each level, players will encounter enemies and environmental hazards such as spikes.
 
 
+
 Death Menu
+
 When you die the death menu will appear.
+
 
 
 
